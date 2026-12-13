@@ -606,6 +606,87 @@ await describe('file watcher', async () => {
 			value: undefined,
 		});
 	});
+
+	await test('watches literal paths containing glob characters', async () => {
+		const fixture = disposeAfterTest(await createFixture({
+			'{env}/[id]/(group)/!bang.js': 'export const value = 1;\n',
+		}));
+		const watcher = disposeAfterTest(createFileWatcher({ debounce: 20 }));
+		const iterator = watcher[Symbol.asyncIterator]();
+		const filePath = fixture.getPath('{env}/[id]/(group)/!bang.js');
+
+		watcher.add(filePath);
+		fs.appendFileSync(filePath, '// change\n');
+
+		expect(await waitForEvent(iterator, event => event.path === filePath)).toStrictEqual({
+			path: filePath,
+			realPath: fs.realpathSync.native(filePath),
+			type: 'change',
+			listed: true,
+		});
+	});
+
+	await test('watches dotfiles and files inside hidden directories', async () => {
+		const fixture = disposeAfterTest(await createFixture({
+			'.env': 'VALUE=1\n',
+			'.hidden/config.js': 'export const value = 1;\n',
+		}));
+		const watcher = disposeAfterTest(createFileWatcher({ debounce: 20 }));
+		const iterator = watcher[Symbol.asyncIterator]();
+		const dotfilePath = fixture.getPath('.env');
+		const hiddenFilePath = fixture.getPath('.hidden/config.js');
+
+		watcher.add(dotfilePath);
+		watcher.add(hiddenFilePath);
+
+		fs.appendFileSync(dotfilePath, 'VALUE=2\n');
+		const dotfileEvent = await waitForEvent(iterator, event => event.path === dotfilePath);
+		expect(dotfileEvent.type).toBe('change');
+
+		fs.appendFileSync(hiddenFilePath, '// change\n');
+		const hiddenFileEvent = await waitForEvent(iterator, event => event.path === hiddenFilePath);
+		expect(hiddenFileEvent.type).toBe('change');
+	});
+
+	await test('remove stops reporting retired files and releases unused directory handles', async () => {
+		const fixture = disposeAfterTest(await createFixture({
+			'a.js': 'export const a = 1;\n',
+			'b.js': 'export const b = 1;\n',
+		}));
+		const watcher = disposeAfterTest(createFileWatcher({ debounce: 20 }));
+		const iterator = watcher[Symbol.asyncIterator]();
+		const aPath = fixture.getPath('a.js');
+		const bPath = fixture.getPath('b.js');
+
+		watcher.add(aPath);
+		watcher.add(bPath);
+		expect(watcher.stats().files).toBe(2);
+		expect(watcher.stats().handles).toBe(1);
+
+		// Removing one file keeps the shared directory handle active for the sibling
+		watcher.remove(aPath);
+		expect(watcher.stats().files).toBe(1);
+		expect(watcher.stats().handles).toBe(1);
+
+		fs.appendFileSync(aPath, '// retired\n');
+		const pending = iterator.next();
+		await expectIdle(pending, 250);
+
+		fs.appendFileSync(bPath, '// still active\n');
+		const result = await waitForResult(pending);
+		expect(result.done).toBe(false);
+		expect(result.value).toStrictEqual([{
+			path: bPath,
+			realPath: fs.realpathSync.native(bPath),
+			type: 'change',
+			listed: true,
+		}]);
+
+		// Removing the last file in the directory releases the OS directory handle
+		watcher.remove(bPath);
+		expect(watcher.stats().files).toBe(0);
+		expect(watcher.stats().handles).toBe(0);
+	});
 });
 
 await describe('ipc', async () => {
@@ -905,6 +986,50 @@ await describe('ipc', async () => {
 		await exit;
 		const dependencyResult = await dependency;
 		expect(dependencyResult.value).toStrictEqual({ path: '/tmp/composed.js' });
+	});
+
+	await test('parent ipc composes with existing custom user stdio pipes', async () => {
+		const ipc = createIpc({
+			stdio: [
+				'ignore',
+				'ignore',
+				'ignore',
+				'pipe',
+			],
+		});
+		expect(ipc.fd).toBe(4);
+
+		const child = spawn(
+			process.execPath,
+			[
+				'--input-type=module',
+				'--eval',
+				`
+					import fs from 'node:fs';
+					import { connectIpc } from ${JSON.stringify(sourceIpcUrl)};
+					fs.writeSync(3, 'user-pipe-payload');
+					connectIpc()?.send({ type: 'dependency', path: '/tmp/with-user-pipe.js' });
+				`,
+			],
+			{
+				stdio: ipc.stdio,
+				env: {
+					...process.env,
+					...ipc.env,
+				},
+			},
+		);
+		const userPipe = child.stdio[3];
+		if (!userPipe) {
+			throw new Error('Expected user pipe at stdio[3]');
+		}
+		const exit = once(child, 'exit');
+		const userPayload = readStreamText(userPipe as AsyncIterable<Buffer | string>);
+		const dependencies = await collect(readDependencies(ipc.read(child)));
+		await exit;
+
+		expect(await userPayload).toBe('user-pipe-payload');
+		expect(dependencies).toStrictEqual([{ path: '/tmp/with-user-pipe.js' }]);
 	});
 
 	await test('child ipc can write from worker threads', async () => {
